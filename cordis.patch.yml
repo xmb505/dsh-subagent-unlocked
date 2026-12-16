@@ -1,0 +1,22 @@
+# Auto-patch the official subagent stack on install. No user profile or
+# node_modules file is edited: loader patch layers are applied by the profile.
+- id: ui-settings-subagent
+  name: '@deepseek-ai/dsh-client-ui-settings-subagent'
+  disabled: true
+
+# The static allowedModels list is replaced by the plugin's live LLM catalog.
+- id: subagent-model-selection-settings
+  name: '@deepseek-ai/dsh-tool-subagent/model-selection-settings'
+  disabled: true
+
+# @deepseek-harness-tui/dsh-tui mounts a second copy of the same official
+# settings service under this id in mixed profiles. Disable it as well; on a
+# profile without that bundle the loader skips this missing target with a
+# warning, which is harmless.
+- id: dsh-tui-subagent-model-selection-settings
+  name: '@deepseek-ai/dsh-tool-subagent/model-selection-settings'
+  disabled: true
+
+- insert:
+    - id: subagent-unlocked
+      name: dsh-subagent-unlocked

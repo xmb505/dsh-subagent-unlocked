@@ -1,0 +1,36 @@
+{
+  "name": "dsh-subagent-unlocked",
+  "version": "0.1.0",
+  "description": "Runtime unlock for the official DeepSeek Harness subagent stack: unlimited recursion, arbitrary models, direct-parent model switching, and a live model catalog. Removes the subagent settings page.",
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "lib",
+    "cordis.patch.yml",
+    "locale",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "subagent"
+  ],
+  "license": "MIT"
+}

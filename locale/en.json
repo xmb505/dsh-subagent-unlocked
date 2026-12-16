@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Subagent unlocked",
+    "description": "Runtime unlock for the official subagent stack: unlimited recursion, arbitrary models, direct-parent model switching, and a live model catalog. Removes the subagent settings page."
+  }
+}
