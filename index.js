@@ -61,6 +61,13 @@ async function listLiveModels(ctx, args, exec) {
   return `${formatModel(registered.id, info)}\nReasoning efforts:\n${formatEfforts(info)}`
 }
 
+/** Validate a route through the live LLM runtime; absence of effort uses the model default. */
+function preflightRoute(ctx, selection, signal) {
+  const config = { provider: selection.provider, model: selection.model }
+  if (selection.reasoningEffort !== undefined) config.reasoningEffort = selection.reasoningEffort
+  return ctx.llm.resolveCallConfig(config, signal)
+}
+
 /** Build the new model-facing switch tool. */
 function buildSwitchModelTool(ctx) {
   return {
@@ -123,8 +130,11 @@ function buildSwitchModelTool(ctx) {
       if (ctx.subagents.rootOf(caller).id !== ctx.subagents.rootOf(target).id) {
         throw new Error('switch_model can only change a direct child in the caller\'s own subagent tree')
       }
-      await ctx.llm.resolveCallConfig(selection, exec.signal)
+      await preflightRoute(ctx, selection, exec.signal)
       exec.signal.throwIfAborted()
+      if (ctx.agents.get(targetId) !== target) {
+        throw new Error(`switch_model target "${args.target}" is no longer live; the target was disposed before the switch could be recorded`)
+      }
       target.model.select(selection)
       return `Changed ${target.id} to ${selection.provider}/${selection.model}`
         + `${selection.reasoningEffort === undefined ? '' : ` (effort ${selection.reasoningEffort})`}. `
@@ -144,7 +154,11 @@ export function apply(ctx, config = {}) {
   if (typeof originalResolveMaxDepth !== 'function') {
     throw new Error('dsh-subagent-unlocked: official subagent runtime has no resolveMaxDepth method')
   }
-  ctx.subagents.resolveMaxDepth = () => limits.maxDepth
+  // Preserve the official 'provider-managed' sentinel: external backends
+  // without depthLimit capability must keep receiving undefined.
+  ctx.subagents.resolveMaxDepth = configured => (
+    configured === 'provider-managed' ? undefined : limits.maxDepth
+  )
 
   /** @type {Map<object, {maxActiveSubagents: () => number}>} */
   const patchedManagers = new Map()
@@ -176,6 +190,9 @@ export function apply(ctx, config = {}) {
       execute: definition.execute,
       isConcurrencySafe: definition.isConcurrencySafe,
     }
+    const allowedPresets = Array.isArray(definition.parameters.properties.agent_preset?.enum)
+      ? [...definition.parameters.properties.agent_preset.enum]
+      : undefined
     definition.parameters = withModelParameters(definition.parameters)
     definition.description = `${definition.description} Optional \`provider\`, \`model\`, and \`reasoning_effort\` choose any currently registered child LLM route; omit them to inherit the parent route. Use \`list_subagent_models\` to inspect the live catalog, or \`switch_model\` to change a live direct child later.`
     definition.isConcurrencySafe = () => true
@@ -187,14 +204,26 @@ export function apply(ctx, config = {}) {
       if (parent === undefined) throw new Error(`${toolName} requires a calling agent (exec.agent was undefined)`)
       if (typeof args.description !== 'string') throw new Error('`description` must be a string')
       if (typeof args.prompt !== 'string') throw new Error('`prompt` must be a string')
-      for (const field of ['cwd', 'name', 'agent_preset']) {
+      for (const field of ['cwd', 'name']) {
         if (args[field] !== undefined && typeof args[field] !== 'string') {
           throw new Error(`\`${field}\` must be a string when supplied`)
         }
       }
+      let agentPreset
+      if (args.agent_preset !== undefined) {
+        if (allowedPresets === undefined) {
+          throw new Error('agent_preset selection is disabled for this tool instance')
+        }
+        if (typeof args.agent_preset !== 'string' || !allowedPresets.includes(args.agent_preset)) {
+          throw new Error(allowedPresets.length === 0
+            ? 'agent_preset selection is disabled for this tool instance'
+            : `agent_preset must be one of: ${allowedPresets.join(', ')}`)
+        }
+        agentPreset = args.agent_preset
+      }
       const selection = parseModelSelection(args)
       if (selection !== undefined) {
-        await ctx.llm.resolveCallConfig(selection, exec.signal)
+        await preflightRoute(ctx, selection, exec.signal)
       }
       exec.signal.throwIfAborted()
       const request = {
@@ -207,7 +236,7 @@ export function apply(ctx, config = {}) {
       }
       if (args.cwd !== undefined) request.cwd = args.cwd
       if (args.name !== undefined) request.name = args.name
-      if (args.agent_preset !== undefined) request.agentPreset = args.agent_preset
+      if (agentPreset !== undefined) request.agentPreset = agentPreset
       if (selection !== undefined) request.agentOptions = selection
       if (limits.maxDepth !== undefined) request.maxDepth = limits.maxDepth
       const started = await ctx.subagents.startActivation(request)
@@ -272,12 +301,30 @@ export function apply(ctx, config = {}) {
   // Register resources and listeners on this plugin's fiber so unload restores
   // the official behavior.
   ctx.effect(() => ctx.tools.register(buildSwitchModelTool(ctx)))
+  const promptText = (context) => {
+    const scope = context?.scope
+    const visible = ['subagent', 'subagent_fork', 'list_subagent_models', 'switch_model']
+      .filter(toolName => ctx.tools.get(toolName, scope) !== undefined)
+    const parts = []
+    if (visible.includes('subagent') || visible.includes('subagent_fork')) {
+      const names = [
+        visible.includes('subagent') ? '`subagent`' : undefined,
+        visible.includes('subagent_fork') ? '`subagent_fork`' : undefined,
+      ].filter(Boolean).join(' and ')
+      parts.push(`Subagent model selection (\`dsh-subagent-unlocked\`): ${names} accept optional \`provider\`, \`model\`, and \`reasoning_effort\`; omit them to inherit the parent\'s current route. Any provider/model currently registered with the LLM runtime is valid; there is no static allowlist.`)
+    }
+    if (visible.includes('list_subagent_models')) {
+      parts.push('Use `list_subagent_models` to query the live catalog: no arguments lists providers; `provider` lists its models; `provider` plus `model` lists reasoning efforts. The catalog is re-read on every call.')
+    }
+    if (visible.includes('switch_model')) {
+      parts.push('`switch_model` changes the model of a live direct child only. It requires `target` (the child\'s agent name or session id) plus `provider` and `model` (and optionally `reasoning_effort`). Only a direct parent may switch a direct child; you cannot switch yourself, your parent, a sibling, or the root agent. The root model is changed by the human through the interface. The target must be currently live, and the change takes effect at the target\'s next model step (an in-flight request is unchanged).')
+    }
+    return parts.join('\n\n')
+  }
   ctx.effect(() => ctx.systemPrompt.section({
     name: 'subagent-unlocked',
     order: ctx.systemPrompt.getSectionOrder('TOOL_SUBAGENT') + 1,
-    text: 'Subagent model selection (`dsh-subagent-unlocked`): `subagent` and `subagent_fork` accept optional `provider`, `model`, and `reasoning_effort`; omit them to inherit the parent\'s current route. Any provider/model currently registered with the LLM runtime is valid; there is no static allowlist.\n\n'
-      + 'Use `list_subagent_models` to query the live catalog: no arguments lists providers; `provider` lists its models; `provider` plus `model` lists reasoning efforts. The catalog is re-read on every call.\n\n'
-      + '`switch_model` changes the model of a live direct child only. It requires `target` (the child\'s agent name or session id) plus `provider` and `model` (and optionally `reasoning_effort`). Only a direct parent may switch a direct child; you cannot switch yourself, your parent, a sibling, or the root agent. The root model is changed by the human through the interface. The target must be currently live, and the change takes effect at the target\'s next model step (an in-flight request is unchanged).',
+    text: promptText,
   }))
   ctx.on('agent/created', ({ agent }) => {
     patchManager()

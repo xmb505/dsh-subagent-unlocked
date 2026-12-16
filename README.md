@@ -34,7 +34,7 @@ Parameters:
 
 | Field | Required | Meaning |
 | --- | --- | --- |
-| `target` | yes | Agent name (for example `lead/worker-1`) or session id of a live direct child |
+| `target` | yes | Agent name (for example `worker-1`, or `worker-1/sub-1` for a grandchild) or session id of a live direct child |
 | `provider` | yes | Registered LLM provider id |
 | `model` | yes | Model id within that provider |
 | `reasoning_effort` | no | Reasoning effort id; omit for the model default |
@@ -48,6 +48,8 @@ Removing the bundle re-enables the official settings rows and their static model
 ## Limitations
 
 - Supports the official standard tool names `subagent`, `subagent_fork`, and `list_subagent_models`; custom-renamed delegation tools are not auto-detected.
+- Backend wiring follows the official standard presets (`subagent` → `spawn`, `subagent_fork` → `fork`). Per-tool `agentOptions`, a configured default `agentPreset`, and custom backend provider names are not carried through; the shipped standard/ptc/cordis presets do not set them. `agent_preset` is only accepted when the original tool schema advertises it, and must match its enum.
+- Tool definitions are rewritten at runtime, so argument validation is performed by this plugin rather than by the official `defineTool()` wrapper. It preserves the required/preset checks but does not reproduce `HarnessError` error codes.
 - Does not resume cold subagents to switch their model; wake or message them first, or choose the model when spawning.
 - Does not switch the root agent's model via tool; use the existing human-facing model selector.
 - Not a fork of the official delegation tools: it mutates their registered definitions in place so their visibility and identity checks stay intact.

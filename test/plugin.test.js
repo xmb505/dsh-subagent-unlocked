@@ -157,7 +157,9 @@ function makeHarness() {
 
   const tools = {
     registered,
-    get(toolName, agent) { return agent?._tools?.get(toolName) },
+    get(toolName, agent) {
+      return agent?._tools?.get(toolName) ?? registered.find(definition => definition.name === toolName)
+    },
     register(definition) {
       registered.push(definition)
       return () => {
@@ -233,7 +235,9 @@ test('core schema and model field helpers', () => {
   assert.throws(() => withModelParameters({ type: 'string' }), /unexpected shape/)
 
   assert.equal(parseModelSelection({}), undefined)
-  assert.deepEqual(parseModelSelection({ provider: 'p', model: 'm' }), { provider: 'p', model: 'm' })
+  const omittedEffort = parseModelSelection({ provider: 'p', model: 'm' })
+  assert.equal(omittedEffort.reasoningEffort, undefined)
+  assert.equal(Object.hasOwn(omittedEffort, 'reasoningEffort'), true)
   assert.deepEqual(
     parseModelSelection({ provider: 'p', model: 'm', reasoning_effort: 'high' }),
     { provider: 'p', model: 'm', reasoningEffort: 'high' },
@@ -275,9 +279,18 @@ test('apply patches tools, caps, prompt, and switch model registration', () => {
   assert.equal(h.registered.length, 1)
   assert.equal(h.registered[0].name, 'switch_model')
   assert.equal(h.sections.length, 1)
-  assert.match(h.sections[0].text, /switch_model/)
-  assert.match(h.sections[0].text, /direct child only/)
+  const rootPrompt = h.sections[0].text({ scope: h.root })
+  assert.match(rootPrompt, /`subagent` and `subagent_fork`/)
+  assert.match(rootPrompt, /switch_model/)
+  assert.match(rootPrompt, /direct child only/)
+  const bareAgent = makeAgent('bare', {})
+  bareAgent._tools = new Map()
+  const barePrompt = h.sections[0].text({ scope: bareAgent })
+  assert.doesNotMatch(barePrompt, /`subagent` and `subagent_fork`/)
+  assert.doesNotMatch(barePrompt, /list_subagent_models/)
+  assert.match(barePrompt, /switch_model/)
   assert.equal(h.subagents.resolveMaxDepth(5), undefined)
+  assert.equal(h.subagents.resolveMaxDepth('provider-managed'), undefined)
   assert.equal(h.subagents.manager.maxActiveSubagents(), Number.MAX_SAFE_INTEGER)
 })
 
@@ -289,6 +302,7 @@ test('apply honours optional caps and restores everything on dispose', () => {
   const originalExecute = spawn.execute
   apply(h.ctx, { maxDepth: 7, maxActiveSubagents: 5 })
   assert.equal(h.subagents.resolveMaxDepth(0), 7)
+  assert.equal(h.subagents.resolveMaxDepth('provider-managed'), undefined)
   assert.equal(h.subagents.manager.maxActiveSubagents(), 5)
   for (const dispose of [...h.disposers].reverse()) dispose()
   assert.equal(h.subagents.resolveMaxDepth, originalResolve)
@@ -331,11 +345,29 @@ test('patched delegation tools preflight and pass arbitrary model routes', async
     model: 'm9',
   }, { agent: h.root, signal })
   assert.equal(h.activated[1].provider, 'fork')
-  assert.deepEqual(h.activated[1].agentOptions, { provider: 'p2', model: 'm9' })
+  assert.equal(h.activated[1].agentOptions.provider, 'p2')
+  assert.equal(h.activated[1].agentOptions.model, 'm9')
+  assert.equal(Object.hasOwn(h.activated[1].agentOptions, 'reasoningEffort'), true)
+  assert.equal(h.activated[1].agentOptions.reasoningEffort, undefined)
+  assert.equal(Object.hasOwn(h.resolveCalls[1], 'reasoningEffort'), false)
 
   await spawn.execute({ description: 'inherit', prompt: 'inherit route' }, { agent: h.root, signal })
   assert.equal(h.activated[2].agentOptions, undefined)
   assert.equal(h.resolveCalls.length, 2)
+
+  // Explicitly selecting the parent's own route without an effort must clear
+  // an inherited effort, not leave the parent's reasoning level in place.
+  await spawn.execute({
+    description: 'same route',
+    prompt: 'same route, default effort',
+    provider: 'p1',
+    model: 'm1',
+  }, { agent: h.root, signal })
+  const sameRoute = h.activated[3].agentOptions
+  assert.equal(Object.hasOwn(sameRoute, 'reasoningEffort'), true)
+  assert.equal(sameRoute.reasoningEffort, undefined)
+  assert.equal(Object.hasOwn(h.resolveCalls[2], 'reasoningEffort'), false)
+  assert.equal(h.resolveCalls.length, 3)
 
   await assert.rejects(
     spawn.execute({ description: 'bad', prompt: 'bad', provider: 'p2' }, { agent: h.root, signal }),
@@ -345,7 +377,26 @@ test('patched delegation tools preflight and pass arbitrary model routes', async
     spawn.execute({ description: 'bad', prompt: 'bad', reasoning_effort: 'low' }, { agent: h.root, signal }),
     /reasoning_effort requires both/,
   )
-  assert.equal(h.activated.length, 3)
+  await assert.rejects(
+    spawn.execute({ description: 'bad', prompt: 'bad', agent_preset: 'other' }, { agent: h.root, signal }),
+    /agent_preset must be one of/,
+  )
+  assert.equal(h.activated.length, 4)
+})
+
+test('agent_preset stays gated by the original tool schema', async () => {
+  const h = makeHarness()
+  delete h.root._tools.get('subagent').parameters.properties.agent_preset
+  apply(h.ctx, {})
+  await assert.rejects(
+    h.root._tools.get('subagent').execute({
+      description: 'bad',
+      prompt: 'bad',
+      agent_preset: 'standard',
+    }, { agent: h.root, signal: makeSignal() }),
+    /agent_preset selection is disabled/,
+  )
+  assert.equal(h.activated.length, 0)
 })
 
 test('patched list tool queries the live catalog on every call', async () => {
@@ -418,6 +469,25 @@ test('switch_model is direct-parent-only, live-only, and validates before select
     switchTool.execute({ provider: 'p2', model: 'm9' }, exec(h.root)),
     /`target`/,
   )
+})
+
+test('switch_model rechecks target liveness after the async preflight', async () => {
+  const h = makeHarness()
+  apply(h.ctx, {})
+  const switchTool = h.registered.find(definition => definition.name === 'switch_model')
+  const originalResolve = h.ctx.llm.resolveCallConfig
+  h.ctx.llm.resolveCallConfig = async (selection, signal) => {
+    h.agents.delete('child')
+    return originalResolve(selection, signal)
+  }
+  await assert.rejects(
+    switchTool.execute({ target: 'child', provider: 'p2', model: 'm9' }, {
+      agent: h.root,
+      signal: makeSignal(),
+    }),
+    /no longer live/,
+  )
+  assert.equal(h.child.model.selected.length, 0)
 })
 
 test('patch aborts loudly on an unexpected official tool shape', () => {
