@@ -68,12 +68,14 @@ function officialListDefinition() {
 function makeAgent(id, header = {}) {
   return {
     id,
+    status: 'idle',
     session: { header },
     model: {
       selected: [],
       current: () => undefined,
       select(selection) { this.selected.push(selection) },
     },
+    whenIdle: () => Promise.resolve(),
   }
 }
 
@@ -100,6 +102,46 @@ function makeHarness() {
   const sections = []
   const activated = []
   const resolveCalls = []
+  const persistedSessions = new Map([
+    ['cold', { header: { origin: 'subagent', parentSession: 'root' }, events: [] }],
+    ['cold-grandchild', { header: { origin: 'subagent', parentSession: 'child' }, events: [] }],
+    ['child', { header: { origin: 'subagent', parentSession: 'root' }, events: [] }],
+  ])
+  const persistenceCalls = []
+  const sessionPersistence = {
+    async stat(id) {
+      const entry = persistedSessions.get(id)
+      return entry === undefined ? undefined : { header: entry.header, revision: String(entry.events.length) }
+    },
+    async open(id, access) {
+      persistenceCalls.push({ id, access })
+      const entry = persistedSessions.get(id)
+      if (entry === undefined) throw new Error(`session "${id}" not found`)
+      if (access === 'write' && entry.owned === true) {
+        const error = new Error(`session "${id}" is already owned by an active write handle`)
+        error.name = 'SessionAlreadyOwnedError'
+        throw error
+      }
+      if (access === 'write') entry.owned = true
+      return {
+        id,
+        header: entry.header,
+        access,
+        async read(offset = 0, length) {
+          const end = length === undefined ? undefined : offset + length
+          return { eventState: 'shared-frozen', events: entry.events.slice(offset, end) }
+        },
+        async append(events) {
+          entry.events.push(...events.map(event => structuredClone(event)))
+        },
+        async flush() { entry.flushed = true },
+        async close() {
+          entry.closed = true
+          if (access === 'write') entry.owned = false
+        },
+      }
+    },
+  }
   const modelCatalog = {
     providers: [
       { id: 'p1', name: 'P1' },
@@ -186,6 +228,9 @@ function makeHarness() {
     subagents,
     systemPrompt,
     llm,
+    get(name) {
+      return name === 'sessionPersistence' ? sessionPersistence : undefined
+    },
     agents: {
       list: () => [root, child, grandchild, sibling],
       get: id => agents.get(id),
@@ -220,6 +265,8 @@ function makeHarness() {
     disposers,
     modelCatalog,
     subagents,
+    persistedSessions,
+    persistenceCalls,
   }
 }
 
@@ -282,7 +329,7 @@ test('apply patches tools, caps, prompt, and switch model registration', () => {
   const rootPrompt = h.sections[0].text({ scope: h.root })
   assert.match(rootPrompt, /`subagent` and `subagent_fork`/)
   assert.match(rootPrompt, /switch_model/)
-  assert.match(rootPrompt, /direct child only/)
+  assert.match(rootPrompt, /direct child \(live or inactive\)/)
   const bareAgent = makeAgent('bare', {})
   bareAgent._tools = new Map()
   const barePrompt = h.sections[0].text({ scope: bareAgent })
@@ -420,7 +467,7 @@ test('patched list tool queries the live catalog on every call', async () => {
   await assert.rejects(list.execute({ provider: 'nope' }, exec), /not registered/)
 })
 
-test('switch_model is direct-parent-only, live-only, and validates before select', async () => {
+test('switch_model is direct-parent-only and validates before select', async () => {
   const h = makeHarness()
   apply(h.ctx, {})
   const switchTool = h.registered.find(definition => definition.name === 'switch_model')
@@ -452,8 +499,12 @@ test('switch_model is direct-parent-only, live-only, and validates before select
     /direct child/,
   )
   await assert.rejects(
-    switchTool.execute({ target: 'cold', provider: 'p2', model: 'm9' }, exec(h.root)),
-    /not live/,
+    switchTool.execute({ target: 'cold-grandchild', provider: 'p2', model: 'm9' }, exec(h.root)),
+    /direct child/,
+  )
+  await assert.rejects(
+    switchTool.execute({ target: 'missing', provider: 'p2', model: 'm9' }, exec(h.root)),
+    /not found/,
   )
   const selectedBefore = h.child.model.selected.length
   await assert.rejects(
@@ -471,7 +522,94 @@ test('switch_model is direct-parent-only, live-only, and validates before select
   )
 })
 
-test('switch_model rechecks target liveness after the async preflight', async () => {
+test('switch_model persists a durable selection for an inactive direct child without waking it', async () => {
+  const h = makeHarness()
+  apply(h.ctx, {})
+  const switchTool = h.registered.find(definition => definition.name === 'switch_model')
+  const cold = h.persistedSessions.get('cold')
+  cold.events.push({
+    type: 'turn/start',
+    seq: 0,
+    time: 1,
+    data: {},
+  })
+
+  const message = await switchTool.execute({
+    target: 'cold',
+    provider: 'p2',
+    model: 'm9',
+    reasoning_effort: 'low',
+  }, { agent: h.root, signal: makeSignal() })
+
+  assert.match(message, /Changed cold to p2\/m9/)
+  assert.match(message, /inactive/)
+  const stored = cold.events.at(-1)
+  assert.equal(stored.type, 'model/selection')
+  assert.equal(stored.seq, 1)
+  assert.equal(stored.data.provider, 'p2')
+  assert.equal(stored.data.model, 'm9')
+  assert.equal(stored.data.reasoningEffort, 'low')
+  assert.equal(Object.hasOwn(stored.data, 'reasoningEffort'), true)
+  assert.equal(cold.flushed, true)
+  assert.equal(cold.closed, true)
+  assert.equal(cold.owned, false)
+  assert.equal(h.ctx.agents.get('cold'), undefined)
+  assert.equal(h.persistenceCalls.at(-1).access, 'write')
+
+  const second = await switchTool.execute({
+    target: 'cold',
+    provider: 'p1',
+    model: 'm1',
+  }, { agent: h.root, signal: makeSignal() })
+  assert.match(second, /Changed cold to p1\/m1/)
+  const storedSecond = cold.events.at(-1)
+  assert.equal(storedSecond.seq, 2)
+  assert.equal(Object.hasOwn(storedSecond.data, 'reasoningEffort'), false)
+})
+
+test('switch_model waits for a running live child to finish before selecting', async () => {
+  const h = makeHarness()
+  apply(h.ctx, {})
+  const switchTool = h.registered.find(definition => definition.name === 'switch_model')
+  h.child.status = 'running'
+  let releaseIdle
+  h.child.whenIdle = () => new Promise(resolve => { releaseIdle = resolve })
+
+  const pending = switchTool.execute({
+    target: 'child',
+    provider: 'p2',
+    model: 'm9',
+  }, { agent: h.root, signal: makeSignal() })
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.equal(h.child.model.selected.length, 0)
+
+  h.child.status = 'idle'
+  releaseIdle()
+  const message = await pending
+  assert.match(message, /Changed child to p2\/m9/)
+  assert.match(message, /running turn finished first/)
+  assert.deepEqual(h.child.model.selected, [{ provider: 'p2', model: 'm9', reasoningEffort: undefined }])
+})
+
+test('switch_model stops waiting when its caller is cancelled', async () => {
+  const h = makeHarness()
+  apply(h.ctx, {})
+  const switchTool = h.registered.find(definition => definition.name === 'switch_model')
+  h.child.status = 'running'
+  h.child.whenIdle = () => new Promise(() => {})
+  const controller = new AbortController()
+  const pending = switchTool.execute({
+    target: 'child',
+    provider: 'p2',
+    model: 'm9',
+  }, { agent: h.root, signal: controller.signal })
+  await new Promise(resolve => setTimeout(resolve, 10))
+  controller.abort(new Error('caller cancelled'))
+  await assert.rejects(pending, /caller cancelled/)
+  assert.equal(h.child.model.selected.length, 0)
+})
+
+test('switch_model falls back to durable storage when the target is disposed during preflight', async () => {
   const h = makeHarness()
   apply(h.ctx, {})
   const switchTool = h.registered.find(definition => definition.name === 'switch_model')
@@ -480,14 +618,17 @@ test('switch_model rechecks target liveness after the async preflight', async ()
     h.agents.delete('child')
     return originalResolve(selection, signal)
   }
-  await assert.rejects(
-    switchTool.execute({ target: 'child', provider: 'p2', model: 'm9' }, {
-      agent: h.root,
-      signal: makeSignal(),
-    }),
-    /no longer live/,
-  )
+  const message = await switchTool.execute({
+    target: 'child',
+    provider: 'p2',
+    model: 'm9',
+  }, { agent: h.root, signal: makeSignal() })
+  assert.match(message, /Changed child to p2\/m9/)
   assert.equal(h.child.model.selected.length, 0)
+  const stored = h.persistedSessions.get('child').events.at(-1)
+  assert.equal(stored.type, 'model/selection')
+  assert.equal(stored.seq, 0)
+  assert.equal(stored.data.provider, 'p2')
 })
 
 test('patch aborts loudly on an unexpected official tool shape', () => {

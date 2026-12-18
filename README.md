@@ -8,7 +8,7 @@ It is a single Host bundle that patches the official subagent plugins at runtime
 - **Unlimited recursion and spawning** — overrides the official depth check and active-child capacity. No profile or `node_modules` file is edited.
 - **Any model, any provider** — `subagent` and `subagent_fork` accept optional `provider`, `model`, and `reasoning_effort`; omit them to inherit the parent route. No allowlist.
 - **Live model catalog** — `list_subagent_models` queries registered providers, models, and reasoning efforts on every call; no hard-coded or session-snapshotted list.
-- **Direct-parent model switching** — new `switch_model` tool. A model may switch a live **direct child** only; it cannot switch itself, its parent, a sibling, or the root agent. The human changes the root model through the existing interface. The change takes effect at the target's next model step.
+- **Direct-parent model switching** — new `switch_model` tool. A model may switch a **direct child** (live or inactive); it cannot switch itself, its parent, a sibling, or the root agent. The human changes the root model through the existing interface. An idle live child switches immediately; a running child is waited on until its current turn finishes, then switched; an inactive child gets a durable `model/selection` event appended to its stored Session log without being woken, and the selection applies the next time it runs.
 - **Prompt and tool guidance** — tool descriptions and a system-prompt section document the new capabilities and restrictions.
 
 ## Install
@@ -34,12 +34,12 @@ Parameters:
 
 | Field | Required | Meaning |
 | --- | --- | --- |
-| `target` | yes | Agent name (for example `worker-1`, or `worker-1/sub-1` for a grandchild) or session id of a live direct child |
+| `target` | yes | Agent name (for example `worker-1`, or `worker-1/sub-1` for a grandchild) or session id of a direct child |
 | `provider` | yes | Registered LLM provider id |
 | `model` | yes | Model id within that provider |
 | `reasoning_effort` | no | Reasoning effort id; omit for the model default |
 
-Only the target's **direct parent** may call it. Self-switches, root-agent switches, sibling switches, ancestor switches, and cold/not-live targets are rejected. Running children can be queued; the in-flight request is unchanged and the next model step uses the new route.
+Only the target's **direct parent** may call it. Self-switches, root-agent switches, sibling switches, and ancestor switches are rejected. When the target is live and idle, the route is selected immediately. When the target is live and running, the tool waits for its current turn to finish before selecting, so the in-flight turn keeps its old route. When the target is inactive, the tool appends a durable `model/selection` event to the stored Session log (via `sessionPersistence`) without waking or resuming it; the next run picks up the new route.
 
 ## Uninstall
 
@@ -50,6 +50,6 @@ Removing the bundle re-enables the official settings rows and their static model
 - Supports the official standard tool names `subagent`, `subagent_fork`, and `list_subagent_models`; custom-renamed delegation tools are not auto-detected.
 - Backend wiring follows the official standard presets (`subagent` → `spawn`, `subagent_fork` → `fork`). Per-tool `agentOptions`, a configured default `agentPreset`, and custom backend provider names are not carried through; the shipped standard/ptc/cordis presets do not set them. `agent_preset` is only accepted when the original tool schema advertises it, and must match its enum.
 - Tool definitions are rewritten at runtime, so argument validation is performed by this plugin rather than by the official `defineTool()` wrapper. It preserves the required/preset checks but does not reproduce `HarnessError` error codes.
-- Does not resume cold subagents to switch their model; wake or message them first, or choose the model when spawning.
+- Switching an inactive child requires the `sessionPersistence` service; without it, only live children can be switched.
 - Does not switch the root agent's model via tool; use the existing human-facing model selector.
 - Not a fork of the official delegation tools: it mutates their registered definitions in place so their visibility and identity checks stay intact.
