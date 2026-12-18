@@ -15,7 +15,7 @@ It is a single Host bundle that patches the official subagent plugins at runtime
 
 Install this directory as a bundle in the profile (Plugins → Add plugin → local directory, or `plugin_manager` `install_bundle` with this directory). Installing it activates the Host plugin and the bundle's `cordis.patch.yml`.
 
-The bundle is written for DSH `0.2.2-rc.5`. It relies on the live official tool definitions, `ctx.subagents` methods, the subagent manager capacity field, and `agent.model.select()`. When an official shape no longer matches, the plugin fails loudly instead of silently skipping the patch.
+The bundle is tested with DSH `0.3.0-rc.2` and was originally written for `0.2.2-rc.5`. It relies on the live official tool definitions, `ctx.subagents` methods, the subagent manager capacity field, `sessionPersistence`, and `agent.model.select()`. When an official shape no longer matches, the plugin fails loudly instead of silently skipping the patch; re-run its tests and a live smoke check after upgrading DSH.
 
 ## Optional manual caps
 
